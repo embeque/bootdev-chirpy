@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/embeque/bootdev-chirpy/internal/auth"
 	"github.com/embeque/bootdev-chirpy/internal/database"
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
@@ -23,6 +24,7 @@ type User struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Email     string    `json:"email"`
+	// HashedPassword string `json:"password"`
 }
 type Chirp struct {
 	ID        uuid.UUID `json:"id"`
@@ -79,31 +81,28 @@ func RespondWithError(w http.ResponseWriter, code int, msg string) {
 		Error: msg,
 	}
 
-	data, err := json.Marshal(jerr)
-	if err != nil {
+	if err := RespondWithJSON(w, code, jerr); err != nil {
 		w.WriteHeader(http.StatusNotAcceptable)
-		// w.Write([]byte(err.Error()))
 		log.Printf("Error marshalling the json: %v", err)
-		return
 	}
-
-	w.WriteHeader(code)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
-
 }
 
-func RespondWithJSON(w http.ResponseWriter, code int, payload any) {
+func RespondWithJSON[T any](w http.ResponseWriter, code int, payload T) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		w.WriteHeader(http.StatusNotAcceptable)
-		log.Printf("Error marshalling the json: %v", err)
-		return
+		return err
 	}
 
-	w.WriteHeader(code)
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
 	w.Write(data)
+	return nil
+}
+
+func decodeRequestBody[T any](req *http.Request) (T, error) {
+	var payload T
+	err := json.NewDecoder(req.Body).Decode(&payload)
+	return payload, err
 }
 func replaceCaseInsensitive(text, oldSub, newSub string) string {
 	// Escape regex metacharacters and prepend the (?i) flag
@@ -151,18 +150,30 @@ func validateParams(params database.CreateChirpParams) (database.CreateChirpPara
 // }
 
 func (cfg *apiConfig) handlerUserCreation(w http.ResponseWriter, req *http.Request) {
-	useremail := struct {
-		Email string `json:"email"`
-	}{}
-	decoder := json.NewDecoder(req.Body)
-	if err := decoder.Decode(&useremail); err != nil {
+	userdata, err := decodeRequestBody[struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}](req)
+	if err != nil {
 		log.Printf("Error decoding the user for creation: %v", err)
 		w.WriteHeader(400)
 		return
 	}
-	email := useremail.Email
+	email := userdata.Email
+	pass := userdata.Password
+	hash, err := auth.HashPassword(pass)
+	if err != nil {
+		log.Printf("Error creating hash of password: %v", err)
+		w.WriteHeader(400)
+		return
+	}
 
-	user, err := cfg.DBQueries.CreateUser(req.Context(), email)
+	userparams := database.CreateUserParams{
+		Email:          email,
+		HashedPassword: hash,
+	}
+
+	user, err := cfg.DBQueries.CreateUser(req.Context(), userparams)
 	if err != nil {
 		log.Printf("Error creating user in database: %v", err)
 		w.WriteHeader(400)
@@ -176,27 +187,22 @@ func (cfg *apiConfig) handlerUserCreation(w http.ResponseWriter, req *http.Reque
 		CreatedAt: user.CreatedAt,
 		UpdatedAt: user.UpdatedAt,
 		Email:     user.Email,
+		// HashedPassword:
 	}
 
-	data, err := json.Marshal(jsonuser)
-	if err != nil {
+	if err := RespondWithJSON(w, http.StatusCreated, jsonuser); err != nil {
 		log.Printf("Error encoding the user to json: %v", err)
 		w.WriteHeader(400)
 		return
 	}
-
-	w.WriteHeader(http.StatusCreated)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
 }
 
 func (cfg *apiConfig) handlerChirpCreation(w http.ResponseWriter, req *http.Request) {
-	chirpData := struct {
+	chirpData, err := decodeRequestBody[struct {
 		Body   string    `json:"body"`
 		UserId uuid.UUID `json:"user_id"`
-	}{}
-	decoder := json.NewDecoder(req.Body)
-	if err := decoder.Decode(&chirpData); err != nil {
+	}](req)
+	if err != nil {
 		log.Printf("Error decoding the user for creation: %v", err)
 		w.WriteHeader(400)
 		return
@@ -233,16 +239,11 @@ func (cfg *apiConfig) handlerChirpCreation(w http.ResponseWriter, req *http.Requ
 		UserID:    chirp.UserID,
 	}
 
-	data, err := json.Marshal(jsonchirp)
-	if err != nil {
+	if err := RespondWithJSON(w, http.StatusCreated, jsonchirp); err != nil {
 		log.Printf("Error encoding the chirp to json: %v", err)
 		w.WriteHeader(400)
 		return
 	}
-
-	w.WriteHeader(http.StatusCreated)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
 }
 
 func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, req *http.Request) {
@@ -265,16 +266,11 @@ func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, req *http.Request)
 		}
 		result = append(result, main_chirp)
 	}
-	data, err := json.Marshal(result)
-	if err != nil {
+	if err := RespondWithJSON(w, http.StatusOK, result); err != nil {
 		log.Printf("Error encoding the chirps to json: %v", err)
 		w.WriteHeader(400)
 		return
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write(data)
 }
 
 func (cfg *apiConfig) handlerGetChirp(w http.ResponseWriter, req *http.Request) {
@@ -301,17 +297,58 @@ func (cfg *apiConfig) handlerGetChirp(w http.ResponseWriter, req *http.Request) 
 		UserID:    chirp.UserID,
 	}
 
-	data, err := json.Marshal(mChirp)
-	if err != nil {
+	if err := RespondWithJSON(w, http.StatusOK, mChirp); err != nil {
 		log.Printf("Error encoding the chirp to json: %v", err)
 		w.WriteHeader(400)
 		return
 	}
+}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
-	w.WriteHeader(http.StatusOK)
+func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, req *http.Request) {
+	bodyData, err := decodeRequestBody[struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}](req)
+	if err != nil {
+		log.Printf("Error decoding the request body: %v", err)
+		w.WriteHeader(400)
+		return
+	}
+	email := bodyData.Email
+	pass := bodyData.Password
 
+	// to get the hash of the user of the given email
+	// get the user with email
+	user, err := cfg.DBQueries.GetUserWithEmail(req.Context(), email)
+	if err != nil {
+		log.Printf("Error getting user from database with email: %v", err)
+		w.WriteHeader(401)
+		return
+	}
+
+	check, err := auth.CheckPasswordHash(pass, user.HashedPassword)
+	if err != nil {
+		log.Printf("Error checking the password: %v", err)
+		w.WriteHeader(401)
+		return
+	}
+
+	if check { // authorized
+		// w.WriteHeader(200)
+		if err := RespondWithJSON(w, 200, User{
+			ID:        user.ID,
+			CreatedAt: user.CreatedAt,
+			UpdatedAt: user.UpdatedAt,
+			Email:     user.Email,
+		}); err != nil {
+			log.Printf("Error marshalling the json: %v", err)
+			w.WriteHeader(http.StatusNotAcceptable)
+		}
+	} else {
+		w.WriteHeader(401)
+		msg := []byte("Incorrect email or password")
+		w.Write(msg)
+	}
 }
 
 func main() {
@@ -337,6 +374,7 @@ func main() {
 	mux.HandleFunc("POST /api/chirps", apiCfg.handlerChirpCreation)
 	mux.HandleFunc("GET /api/chirps", apiCfg.handlerGetChirps)
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.handlerGetChirp)
+	mux.HandleFunc("POST /api/login", apiCfg.handlerLogin)
 	mux.Handle(
 		"/app/",
 		http.StripPrefix(
