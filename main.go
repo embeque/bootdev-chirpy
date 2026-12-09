@@ -8,22 +8,25 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/joho/godotenv"
 
 	"github.com/embeque/bootdev-chirpy/internal/auth"
 	"github.com/embeque/bootdev-chirpy/internal/database"
-	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 )
 
 type User struct {
-	ID        uuid.UUID `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Email     string    `json:"email"`
+	ID           uuid.UUID `json:"id"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	Email        string    `json:"email"`
+	Token        string    `json:"token"`
+	RefreshToken string    `json:"refresh_token"`
 	// HashedPassword string `json:"password"`
 }
 type Chirp struct {
@@ -38,6 +41,7 @@ type apiConfig struct {
 	fileserverHits atomic.Int32
 	DBQueries      *database.Queries
 	PLATFORM       string
+	SECRET         string
 }
 
 func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
@@ -46,6 +50,40 @@ func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 		next.ServeHTTP(w, req)
 	})
 }
+
+func (cfg *apiConfig) Validate(w http.ResponseWriter, req *http.Request) uuid.UUID {
+	token, err := auth.GetBearerToken(req.Header)
+	if err != nil {
+		log.Printf("Error get 'Authorization' header from the request: %v", err)
+		w.WriteHeader(401)
+		return uuid.UUID{}
+	}
+	userId, err := auth.ValidateJWT(token, cfg.SECRET)
+	if err != nil {
+		log.Printf("Error Authenticating the user: %v", err)
+		w.WriteHeader(401)
+		return uuid.UUID{}
+	}
+
+	// log.Printf("JWT User ID: %s", userId)
+	// log.Printf("Request User ID: %s", cUserId)
+
+	// log.Printf("Are they equal? %v", userId == cUserId)
+
+	// if userId != cUserId {
+	// 	log.Printf("User is not who he is saying he is ... ")
+	// 	return false
+	// }
+	return userId
+}
+
+// func (cfg *apiConfig) middlewareAuthenticate(next func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
+// 	return func(w http.ResponseWriter, req *http.Request) {
+
+// 		// if authenticated
+// 		next(w, req)
+// 	}
+// }
 
 func (cfg *apiConfig) handlerMetrics(w http.ResponseWriter, req *http.Request) {
 	count := cfg.fileserverHits.Load()
@@ -199,8 +237,8 @@ func (cfg *apiConfig) handlerUserCreation(w http.ResponseWriter, req *http.Reque
 
 func (cfg *apiConfig) handlerChirpCreation(w http.ResponseWriter, req *http.Request) {
 	chirpData, err := decodeRequestBody[struct {
-		Body   string    `json:"body"`
-		UserId uuid.UUID `json:"user_id"`
+		Body string `json:"body"`
+		// UserId uuid.UUID `json:"user_id"`
 	}](req)
 	if err != nil {
 		log.Printf("Error decoding the user for creation: %v", err)
@@ -209,10 +247,19 @@ func (cfg *apiConfig) handlerChirpCreation(w http.ResponseWriter, req *http.Requ
 	}
 
 	body := chirpData.Body
-	userId := chirpData.UserId
+	// userId := chirpData.UserId
+	// fmt.Println(userId)
+
+	// JWT Validation
+	userId := cfg.Validate(w, req)
+	if userId == uuid.Nil {
+		log.Print("ValidationError")
+		return
+	}
+
 	creationParams := database.CreateChirpParams{
 		Body:   body,
-		UserID: uuid.UUID(userId),
+		UserID: userId,
 	}
 
 	validparams, err := validateParams(creationParams)
@@ -241,7 +288,7 @@ func (cfg *apiConfig) handlerChirpCreation(w http.ResponseWriter, req *http.Requ
 
 	if err := RespondWithJSON(w, http.StatusCreated, jsonchirp); err != nil {
 		log.Printf("Error encoding the chirp to json: %v", err)
-		w.WriteHeader(400)
+		// w.WriteHeader(400)
 		return
 	}
 }
@@ -304,11 +351,17 @@ func (cfg *apiConfig) handlerGetChirp(w http.ResponseWriter, req *http.Request) 
 	}
 }
 
+// func createRefreshToken(userid uuid.UUID){
+
+// }
+
 func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, req *http.Request) {
 	bodyData, err := decodeRequestBody[struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
+		// Expiration int    `json:"expires_in_seconds"`
 	}](req)
+
 	if err != nil {
 		log.Printf("Error decoding the request body: %v", err)
 		w.WriteHeader(400)
@@ -316,6 +369,10 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, req *http.Request) {
 	}
 	email := bodyData.Email
 	pass := bodyData.Password
+	exp := 3600
+	// if exp > 3600 || exp == 0 {
+	// 	exp = 3600
+	// }
 
 	// to get the hash of the user of the given email
 	// get the user with email
@@ -334,12 +391,32 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if check { // authorized
-		// w.WriteHeader(200)
+		w.WriteHeader(200)
+		token, err := auth.MakeJWT(user.ID, cfg.SECRET, time.Duration(exp)*time.Second)
+		if err != nil {
+			log.Printf("Error making token from userid: %v", err)
+			return
+		}
+		// create refresh token
+		rttoken := auth.MakeRefreshToken()
+		rtParams := database.CreateRefreshTokenParams{
+			Token:     rttoken,
+			UserID:    user.ID,
+			ExpiresAt: time.Now().AddDate(0, 0, 60),
+		}
+		_, err = cfg.DBQueries.CreateRefreshToken(req.Context(), rtParams)
+		if err != nil {
+			log.Printf("Error creating refresh token db entry: %v", err)
+			return
+		}
+
 		if err := RespondWithJSON(w, 200, User{
-			ID:        user.ID,
-			CreatedAt: user.CreatedAt,
-			UpdatedAt: user.UpdatedAt,
-			Email:     user.Email,
+			ID:           user.ID,
+			CreatedAt:    user.CreatedAt,
+			UpdatedAt:    user.UpdatedAt,
+			Email:        user.Email,
+			Token:        token,
+			RefreshToken: rttoken,
 		}); err != nil {
 			log.Printf("Error marshalling the json: %v", err)
 			w.WriteHeader(http.StatusNotAcceptable)
@@ -351,9 +428,108 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+func (cfg *apiConfig) handlerRefresh(w http.ResponseWriter, req *http.Request) {
+	authHeader := req.Header.Get("Authorization")
+	if authHeader == "" {
+		log.Printf("No Refresh token in Headers")
+		return
+	}
+
+	h_str := strings.Split(authHeader, " ")
+	token := h_str[len(h_str)-1]
+
+	refresh_token, err := cfg.DBQueries.GetRefreshToken(req.Context(), token)
+	if err != nil {
+		log.Printf("Error Getting refresh token from db: %v", err)
+		return
+	}
+
+	if refresh_token.RevokedAt.Valid || refresh_token.ExpiresAt.Before(time.Now()) {
+		w.WriteHeader(401)
+		return
+	}
+
+	// w.WriteHeader(200)
+	// user, err := cfg.DBQueries.GetUserFromRefreshToken(req.Context(), token)
+	// if err != nil {
+	// 	log.Printf("Error getting user from db using token: %v", err)
+	// 	return
+	// }
+	new_access_token, err := auth.MakeJWT(refresh_token.UserID, cfg.SECRET, time.Hour)
+	if err != nil {
+		log.Printf("Error creating new token for user: %v", err)
+		return
+	}
+
+	err = RespondWithJSON(w, 200, struct {
+		Token string `json:"token"`
+	}{
+		Token: new_access_token,
+	})
+	if err != nil {
+		log.Printf("Error responding with the json object :%v", err)
+		return
+	}
+}
+
+func (cfg *apiConfig) handlerRevoke(w http.ResponseWriter, req *http.Request) {
+	authHeader := req.Header.Get("Authorization")
+	if authHeader == "" {
+		log.Printf("No Refresh token in Headers")
+		return
+	}
+
+	h_str := strings.Split(authHeader, " ")
+	token := h_str[len(h_str)-1]
+
+	// refresh_token, err := cfg.DBQueries.GetRefreshToken(req.Context(), token)
+	// if err != nil {
+	// 	log.Printf("Error Getting refresh token from db: %v", err)
+	// 	return
+	// }
+
+	_, err := cfg.DBQueries.RevokeToken(req.Context(), token)
+	if err != nil {
+		log.Printf("Error revoking token: %v", err)
+		return
+	}
+
+	w.WriteHeader(204)
+
+	// if refresh_token.RevokedAt.Valid && refresh_token.ExpiresAt.Before(time.Now()) {
+	// 	w.WriteHeader(401)
+	// 	return
+	// }
+
+	// // w.WriteHeader(200)
+	// // user, err := cfg.DBQueries.GetUserFromRefreshToken(req.Context(), token)
+	// // if err != nil {
+	// // 	log.Printf("Error getting user from db using token: %v", err)
+	// // 	return
+	// // }
+	// new_access_token, err := auth.MakeJWT(refresh_token.UserID, cfg.SECRET, time.Hour)
+	// if err != nil {
+	// 	log.Printf("Error creating new token for user: %v", err)
+	// 	return
+	// }
+
+	// err = RespondWithJSON(w, 200, struct {
+	// 	Token string `json:"token"`
+	// }{
+	// 	Token: new_access_token,
+	// })
+	// if err != nil {
+	// 	log.Printf("Error responding with the json object :%v", err)
+	// 	return
+	// }
+}
+
 func main() {
+	// authcheck()
+
 	godotenv.Load()
 	dbURL := os.Getenv("DB_URL")
+
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		log.Printf("Error opening the database connection: %v", err)
@@ -364,6 +540,7 @@ func main() {
 		fileserverHits: atomic.Int32{},
 		DBQueries:      dbq,
 		PLATFORM:       os.Getenv("PLATFORM"),
+		SECRET:         os.Getenv("SECRET"),
 	}
 	mux := http.ServeMux{}
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
@@ -375,6 +552,8 @@ func main() {
 	mux.HandleFunc("GET /api/chirps", apiCfg.handlerGetChirps)
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.handlerGetChirp)
 	mux.HandleFunc("POST /api/login", apiCfg.handlerLogin)
+	mux.HandleFunc("POST /api/refresh", apiCfg.handlerRefresh)
+	mux.HandleFunc("POST /api/revoke", apiCfg.handlerRevoke)
 	mux.Handle(
 		"/app/",
 		http.StripPrefix(
@@ -400,3 +579,31 @@ func handlerReady(w http.ResponseWriter, req *http.Request) {
 
 	w.Write([]byte("OK"))
 }
+
+// func authcheck() {
+// 	usid := uuid.New()
+// 	bytes := make([]byte, 50)
+// 	if _, err := rand.Read(bytes); err != nil {
+// 		log.Print(err)
+// 		return
+// 	}
+
+// 	secret := base64.URLEncoding.EncodeToString(bytes)
+
+// 	fmt.Printf("created secret: %v\n", secret)
+
+// 	token, err := auth.MakeJWT(usid, secret, time.Hour)
+// 	if err != nil {
+// 		log.Print(err)
+// 		return
+// 	}
+
+// 	fmt.Println("token created")
+
+// 	newusid, err := auth.ValidateJWT(token, secret)
+// 	if err != nil {
+// 		fmt.Print(err)
+// 		return
+// 	}
+// 	fmt.Printf("user id retrieved: %v\nz", newusid)
+// }
