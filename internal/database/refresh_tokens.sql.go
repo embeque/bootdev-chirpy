@@ -61,26 +61,21 @@ func (q *Queries) GetRefreshToken(ctx context.Context, token string) (RefreshTok
 	return i, err
 }
 
-const getUserFromRefreshToken = `-- name: GetUserFromRefreshToken :one
-select users.id, users.created_at, users.updated_at, users.email, users.hashed_password from users 
-inner join refresh_tokens on refresh_tokens.user_id = users.id
-where token = $1
+const getUserToken = `-- name: GetUserToken :one
+select token from refresh_tokens
+inner join users on users.id = refresh_tokens.user_id
+where user_id = $1
 `
 
-func (q *Queries) GetUserFromRefreshToken(ctx context.Context, token string) (User, error) {
-	row := q.db.QueryRowContext(ctx, getUserFromRefreshToken, token)
-	var i User
-	err := row.Scan(
-		&i.ID,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.Email,
-		&i.HashedPassword,
-	)
-	return i, err
+func (q *Queries) GetUserToken(ctx context.Context, userID uuid.UUID) (string, error) {
+	row := q.db.QueryRowContext(ctx, getUserToken, userID)
+	var token string
+	err := row.Scan(&token)
+	return token, err
 }
 
 const revokeToken = `-- name: RevokeToken :one
+
 update refresh_tokens
 set 
     revoked_at = NOW(),
@@ -89,6 +84,10 @@ where token = $1
 returning token, created_at, updated_at, user_id, expires_at, revoked_at
 `
 
+// -- name: GetUserFromRefreshToken :one
+// select users.* from users
+// inner join refresh_tokens on refresh_tokens.user_id = users.id
+// where token = $1;
 func (q *Queries) RevokeToken(ctx context.Context, token string) (RefreshToken, error) {
 	row := q.db.QueryRowContext(ctx, revokeToken, token)
 	var i RefreshToken

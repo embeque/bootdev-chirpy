@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,8 +28,20 @@ type User struct {
 	Email        string    `json:"email"`
 	Token        string    `json:"token"`
 	RefreshToken string    `json:"refresh_token"`
+	IsChirpyRed  bool      `json:"is_chirpy_red"`
 	// HashedPassword string `json:"password"`
 }
+
+func toJSONUser(user database.User) User {
+	return User{
+		ID:          user.ID,
+		CreatedAt:   user.CreatedAt,
+		UpdatedAt:   user.UpdatedAt,
+		Email:       user.Email,
+		IsChirpyRed: user.IsChirpyRed,
+	}
+}
+
 type Chirp struct {
 	ID        uuid.UUID `json:"id"`
 	CreatedAt time.Time `json:"created_at"`
@@ -42,6 +55,7 @@ type apiConfig struct {
 	DBQueries      *database.Queries
 	PLATFORM       string
 	SECRET         string
+	PolkaKey       string
 }
 
 func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
@@ -65,15 +79,6 @@ func (cfg *apiConfig) Validate(w http.ResponseWriter, req *http.Request) uuid.UU
 		return uuid.UUID{}
 	}
 
-	// log.Printf("JWT User ID: %s", userId)
-	// log.Printf("Request User ID: %s", cUserId)
-
-	// log.Printf("Are they equal? %v", userId == cUserId)
-
-	// if userId != cUserId {
-	// 	log.Printf("User is not who he is saying he is ... ")
-	// 	return false
-	// }
 	return userId
 }
 
@@ -218,15 +223,7 @@ func (cfg *apiConfig) handlerUserCreation(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	// due to mapping of user struct to json keys
-	// can also change the config of sqlc to generate json code with it
-	jsonuser := User{
-		ID:        uuid.UUID(user.ID),
-		CreatedAt: user.CreatedAt,
-		UpdatedAt: user.UpdatedAt,
-		Email:     user.Email,
-		// HashedPassword:
-	}
+	jsonuser := toJSONUser(user)
 
 	if err := RespondWithJSON(w, http.StatusCreated, jsonuser); err != nil {
 		log.Printf("Error encoding the user to json: %v", err)
@@ -294,15 +291,42 @@ func (cfg *apiConfig) handlerChirpCreation(w http.ResponseWriter, req *http.Requ
 }
 
 func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, req *http.Request) {
-	// chirp struct will be used
-	chirps, err := cfg.DBQueries.GetChirps(req.Context())
-	if err != nil {
-		log.Printf("Error getting chirps from database: %v", err)
-		w.WriteHeader(400)
-		return
+	var result []Chirp
+	var chirps []database.Chirp
+	var err error
+	var sorting string = "asc"
+
+	id_value := req.URL.Query().Get("author_id")
+	sort_value := req.URL.Query().Get("sort")
+	if sort_value == "desc" {
+		sorting = sort_value
 	}
 
-	var result []Chirp
+	if id_value != "" {
+		author_id, err := uuid.Parse(id_value)
+		if err != nil {
+			w.WriteHeader(400)
+			log.Printf("Error parsing the given authorid: %v", err)
+			return
+		}
+		chirps, err = cfg.DBQueries.GetChirpsOfAuthor(req.Context(), author_id)
+		if err != nil {
+			w.WriteHeader(400)
+			log.Printf("Error geting chirps of author from database: %v", err)
+			return
+		}
+
+	} else {
+		// chirp struct will be used
+		chirps, err = cfg.DBQueries.GetChirps(req.Context())
+		if err != nil {
+			log.Printf("Error getting chirps from database: %v", err)
+			w.WriteHeader(400)
+			return
+		}
+	}
+
+	// mapping to local json chirps
 	for _, chirp := range chirps {
 		main_chirp := Chirp{
 			ID:        chirp.ID,
@@ -313,6 +337,16 @@ func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, req *http.Request)
 		}
 		result = append(result, main_chirp)
 	}
+
+	//sorting
+	fmt.Println(result)
+	if sorting != "asc" {
+		sort.Slice(result, func(i, j int) bool {
+			return result[i].CreatedAt.After(result[j].CreatedAt)
+		})
+	}
+	fmt.Println(result)
+
 	if err := RespondWithJSON(w, http.StatusOK, result); err != nil {
 		log.Printf("Error encoding the chirps to json: %v", err)
 		w.WriteHeader(400)
@@ -410,14 +444,10 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		if err := RespondWithJSON(w, 200, User{
-			ID:           user.ID,
-			CreatedAt:    user.CreatedAt,
-			UpdatedAt:    user.UpdatedAt,
-			Email:        user.Email,
-			Token:        token,
-			RefreshToken: rttoken,
-		}); err != nil {
+		jsonuser := toJSONUser(user)
+		jsonuser.Token = token
+		jsonuser.RefreshToken = rttoken
+		if err := RespondWithJSON(w, 200, jsonuser); err != nil {
 			log.Printf("Error marshalling the json: %v", err)
 			w.WriteHeader(http.StatusNotAcceptable)
 		}
@@ -473,22 +503,28 @@ func (cfg *apiConfig) handlerRefresh(w http.ResponseWriter, req *http.Request) {
 }
 
 func (cfg *apiConfig) handlerRevoke(w http.ResponseWriter, req *http.Request) {
-	authHeader := req.Header.Get("Authorization")
-	if authHeader == "" {
-		log.Printf("No Refresh token in Headers")
+	token, err := auth.GetBearerToken(req.Header)
+	if err != nil {
+		log.Printf("Error geting bearertoken :%v", err)
 		return
 	}
+	// authHeader := req.Header.Get("Authorization")
+	// if authHeader == "" {
+	// 	log.Printf("No Refresh token in Headers")
+	// 	return
+	// }
 
-	h_str := strings.Split(authHeader, " ")
-	token := h_str[len(h_str)-1]
+	// h_str := strings.Split(authHeader, " ")
+	// token := h_str[len(h_str)-1]
 
+	// deleteed commands
 	// refresh_token, err := cfg.DBQueries.GetRefreshToken(req.Context(), token)
 	// if err != nil {
 	// 	log.Printf("Error Getting refresh token from db: %v", err)
 	// 	return
 	// }
 
-	_, err := cfg.DBQueries.RevokeToken(req.Context(), token)
+	_, err = cfg.DBQueries.RevokeToken(req.Context(), token)
 	if err != nil {
 		log.Printf("Error revoking token: %v", err)
 		return
@@ -524,6 +560,160 @@ func (cfg *apiConfig) handlerRevoke(w http.ResponseWriter, req *http.Request) {
 	// }
 }
 
+func (cfg *apiConfig) handlerUpdateUser(w http.ResponseWriter, req *http.Request) {
+	token, err := auth.GetBearerToken(req.Header)
+	if err != nil {
+		w.WriteHeader(401)
+		log.Printf("Error geting bearer token: %v", err)
+		return
+	}
+
+	// validate
+	userid, err := auth.ValidateJWT(token, cfg.SECRET)
+	if err != nil {
+		w.WriteHeader(401)
+		log.Printf("Error validating jwt: %v", err)
+		return
+	}
+
+	body, err := decodeRequestBody[struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}](req)
+	if err != nil {
+		log.Printf("Error decoding body: %v", err)
+		return
+	}
+
+	hash, err := auth.HashPassword(body.Password)
+	if err != nil {
+		log.Printf("Error making hash of password: %v", err)
+		return
+	}
+
+	updateParams := database.UpdateUserParams{
+		ID:             userid,
+		Email:          body.Email,
+		HashedPassword: hash,
+	}
+	user, err := cfg.DBQueries.UpdateUser(req.Context(), updateParams)
+	if err != nil {
+		log.Printf("Error updating user: %v", err)
+		return
+	}
+
+	// database.user -> database.User
+	jsonUser := toJSONUser(user)
+	jsonUser.Token = token
+	rttoken, err := cfg.DBQueries.GetUserToken(req.Context(), userid)
+	if err != nil {
+		log.Printf("Error geting refresh token: %v", err)
+		return
+	}
+	jsonUser.RefreshToken = rttoken
+
+	RespondWithJSON(w, 200, jsonUser)
+}
+
+func (cfg *apiConfig) handlerDeleteChirp(w http.ResponseWriter, req *http.Request) {
+	token, err := auth.GetBearerToken(req.Header)
+	if err != nil {
+		w.WriteHeader(401)
+		log.Printf("Error getting bearertoken: %v", err)
+		return
+	}
+
+	// validation
+	userid, err := auth.ValidateJWT(token, cfg.SECRET)
+	if err != nil {
+		w.WriteHeader(403)
+		log.Printf("Error validating jwt: %v", err)
+		return
+	}
+
+	value := req.PathValue("chirpID")
+	chirpid, err := uuid.Parse(value)
+	if err != nil {
+		w.WriteHeader(403)
+		log.Printf("error parsing uuid of chirpid: %v", err)
+		return
+	}
+
+	chirp, err := cfg.DBQueries.GetChirp(req.Context(), chirpid)
+	if err != nil {
+		w.WriteHeader(404)
+		log.Printf("Error getting the chirp from db: %v", err)
+		return
+	}
+
+	// creator of chirp
+	if chirp.UserID != userid {
+		w.WriteHeader(403)
+		msg := "Cannot delete chirp created by another user"
+		w.Write([]byte(msg))
+		return
+	}
+
+	// delete chirp
+	err = cfg.DBQueries.DeleteChirp(req.Context(), chirpid)
+	if err != nil {
+		log.Printf("Error deleting the chirp from db: %v", err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (cfg *apiConfig) handlerSubscribeRed(w http.ResponseWriter, req *http.Request) {
+	api, err := auth.GetAPIKey(req.Header)
+	if err != nil {
+		w.WriteHeader(401)
+		log.Printf("Error geting api key from headers: %v", err)
+		return
+	}
+
+	if api != cfg.PolkaKey {
+		w.WriteHeader(401)
+		log.Printf("Polka api key don't match")
+		return
+	}
+
+	body, err := decodeRequestBody[struct {
+		Event string `json:"event"`
+		Data  struct {
+			UserID string `json:"user_id"`
+		} `json:"data"`
+	}](req)
+	if err != nil {
+		w.WriteHeader(400)
+		log.Printf("Error decoding the request body:%v", err)
+		return
+	}
+
+	if body.Event != "user.upgraded" {
+		w.WriteHeader(204)
+		log.Printf("Received other event: %s", body.Event)
+		return
+	}
+
+	user_id, err := uuid.Parse(body.Data.UserID)
+	if err != nil {
+		w.WriteHeader(400)
+		log.Printf("Error parsing userid: %v", err)
+		return
+	}
+
+	err = cfg.DBQueries.UpgradeWithId(req.Context(), user_id)
+	if err != nil {
+		// see if this func can check if users don't exist
+		w.WriteHeader(404)
+		log.Printf("Error updating the user subscription: %v", err)
+		return
+	}
+
+	// user subscription has been updated
+	w.WriteHeader(204)
+}
+
 func main() {
 	// authcheck()
 
@@ -541,6 +731,7 @@ func main() {
 		DBQueries:      dbq,
 		PLATFORM:       os.Getenv("PLATFORM"),
 		SECRET:         os.Getenv("SECRET"),
+		PolkaKey:       os.Getenv("POLKA_KEY"),
 	}
 	mux := http.ServeMux{}
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
@@ -554,6 +745,11 @@ func main() {
 	mux.HandleFunc("POST /api/login", apiCfg.handlerLogin)
 	mux.HandleFunc("POST /api/refresh", apiCfg.handlerRefresh)
 	mux.HandleFunc("POST /api/revoke", apiCfg.handlerRevoke)
+
+	// authorization
+	mux.HandleFunc("PUT /api/users", apiCfg.handlerUpdateUser)
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.handlerDeleteChirp)
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.handlerSubscribeRed)
 	mux.Handle(
 		"/app/",
 		http.StripPrefix(

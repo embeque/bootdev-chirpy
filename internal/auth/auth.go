@@ -94,6 +94,7 @@ func CheckPasswordHash(password, hash string) (bool, error) {
 	return match, nil
 }
 
+// works on assumption that there is not space on the end
 func GetBearerToken(headers http.Header) (string, error) {
 	token := headers.Get("Authorization")
 	if token == "" {
@@ -110,5 +111,17 @@ func GetBearerToken(headers http.Header) (string, error) {
 	parts := strings.Split(token, " ")
 	token = parts[len(parts)-1]
 
-	return token, nil
+	return strings.TrimSpace(token), nil
+}
+
+func GetAPIKey(headers http.Header) (string, error) {
+	api := headers.Get("Authorization")
+	if api == "" {
+		return api, fmt.Errorf("'Authorization' header not found")
+	}
+
+	parts := strings.Split(api, " ")
+	api = parts[len(parts)-1]
+
+	return strings.TrimSpace(api), nil
 }
